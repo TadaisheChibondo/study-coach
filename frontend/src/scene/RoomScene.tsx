@@ -97,13 +97,15 @@ interface Pose {
 
 function poseForBoard(target: BoardId, aspect: number, fov: number): Pose {
   const b = BOARD_LAYOUT[target]
-  const tanH = Math.tan(THREE.MathUtils.degToRad(fov) / 2)
+  const narrow = aspect < 0.75
+  const effectiveFov = narrow ? 75 : fov
+  const tanH = Math.tan(THREE.MathUtils.degToRad(effectiveFov) / 2)
   const rawDist = Math.max(
     (b.size[1] * 1.2) / (2 * tanH),
     (b.size[0] * 1.15) / (2 * tanH * aspect)
   )
   // Stay comfortably inside the room walls
-  const dist = THREE.MathUtils.clamp(rawDist, 2.8, 4.4)
+  const dist = THREE.MathUtils.clamp(rawDist, 2.8, narrow ? 6.2 : 4.4)
   return {
     px: b.pos[0] + b.normal[0] * dist,
     py: b.pos[1] + b.normal[1] * dist,
@@ -206,6 +208,12 @@ function RoomRig({ from, focus }: { from: RoomSceneProps['from']; focus: BoardId
     const dt = Math.min(delta, 0.05)
     const cam = camera as THREE.PerspectiveCamera
     const aspect = size.width / size.height
+    const narrow = aspect < 0.75
+    const targetFov = narrow ? 75 : 50
+    if (cam.fov !== targetFov) {
+      cam.fov = targetFov
+      cam.updateProjectionMatrix()
+    }
 
     if (!ready.current) {
       if (from && from !== 'entry') {
@@ -214,7 +222,7 @@ function RoomRig({ from, focus }: { from: RoomSceneProps['from']; focus: BoardId
         look.current.set(s.lx, s.ly, s.lz)
         view.current.yaw = BOARD_LAYOUT[from].yaw
       } else {
-        cam.position.set(0, 2.55, from === 'entry' ? 1.4 : view.current.zoomZ)
+        cam.position.set(0, 2.55, narrow ? 4.2 : from === 'entry' ? 1.4 : view.current.zoomZ)
         look.current.set(0, 2.45, BACK_WALL_Z)
       }
       ready.current = true
@@ -233,7 +241,7 @@ function RoomRig({ from, focus }: { from: RoomSceneProps['from']; focus: BoardId
       const { yaw, pitch, zoomZ } = view.current
       const camX = 0
       const camY = 2.55
-      const camZ = zoomZ
+      const camZ = narrow ? Math.max(zoomZ, 4.2) : zoomZ
 
       const lookX = camX + Math.sin(yaw) * Math.cos(pitch) * 4.5
       const lookY = camY + Math.sin(pitch) * 4.5
@@ -597,12 +605,12 @@ export function RoomScene({
       )}
 
       {/* Bottom wall switcher */}
-      <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 rounded-full bg-white/95 border border-slate-300 px-2 py-1.5 shadow-md backdrop-blur">
+      <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 flex max-w-[calc(100%-1rem)] items-center gap-0.5 sm:gap-1.5 rounded-full bg-white/95 border border-slate-300 px-1 sm:px-2 py-1.5 shadow-md backdrop-blur">
         {focus && onBack && (
           <button
             type="button"
             onClick={onBack}
-            className="px-3 py-1 rounded-full bg-black text-white text-xs font-semibold cursor-pointer"
+            className="px-1.5 sm:px-3 py-1 rounded-full bg-black text-white text-[10px] sm:text-xs font-semibold cursor-pointer shrink-0"
           >
             ← Room
           </button>
@@ -610,29 +618,32 @@ export function RoomScene({
         <button
           type="button"
           onClick={() => onBoard('lesson')}
-          className={`px-3 py-1 rounded-full text-xs font-semibold transition cursor-pointer ${
+          className={`px-1.5 sm:px-3 py-1 rounded-full text-[10px] sm:text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
             focus === 'lesson' ? 'bg-indigo-600 text-white' : 'text-black hover:bg-slate-200'
           }`}
         >
-          Left · Lesson
+          <span className="sm:hidden">Lesson</span>
+          <span className="hidden sm:inline">Left · Lesson</span>
         </button>
         <button
           type="button"
           onClick={() => onBoard('ask')}
-          className={`px-3 py-1 rounded-full text-xs font-semibold transition cursor-pointer ${
+          className={`px-1.5 sm:px-3 py-1 rounded-full text-[10px] sm:text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
             focus === 'ask' ? 'bg-indigo-600 text-white' : 'text-black hover:bg-slate-200'
           }`}
         >
-          Center · Ask
+          <span className="sm:hidden">Ask</span>
+          <span className="hidden sm:inline">Center · Ask</span>
         </button>
         <button
           type="button"
           onClick={() => onBoard('progress')}
-          className={`px-3 py-1 rounded-full text-xs font-semibold transition cursor-pointer ${
+          className={`px-1.5 sm:px-3 py-1 rounded-full text-[10px] sm:text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
             focus === 'progress' ? 'bg-indigo-600 text-white' : 'text-black hover:bg-slate-200'
           }`}
         >
-          Right · Progress
+          <span className="sm:hidden">Progress</span>
+          <span className="hidden sm:inline">Right · Progress</span>
         </button>
       </div>
     </>
