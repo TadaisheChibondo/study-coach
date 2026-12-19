@@ -1,12 +1,12 @@
-import { useEffect, useRef } from 'react'
-import { Canvas, useFrame } from '@react-three/fiber'
+import { useEffect, useRef, type ReactNode } from 'react'
+import { Canvas, useFrame, useThree } from '@react-three/fiber'
+import { ArrowLeft } from 'lucide-react'
 import * as THREE from 'three'
 import { Owl } from './Owl'
 import { Bookshelf, Box, Lamp, Plant } from './parts'
 import {
   AMBER,
   CANVAS_STYLE,
-  CHALK,
   FONT_BODY,
   FONT_DISPLAY,
   GL,
@@ -30,20 +30,61 @@ export interface RoomSceneProps {
   /** board the camera is currently flying into */
   focus: BoardId | null
   onBoard: (id: BoardId) => void
+  /** zoom camera back out to the room center */
+  onBack?: () => void
+  /** React UI shown when zoomed onto each of the 3 walls */
+  askContent?: ReactNode
+  lessonContent?: ReactNode
+  progressContent?: ReactNode
 }
 
-const WALL_Z = -2.45
+const BACK_WALL_Z = -2.45
+const SIDE_WALL_X = 5.45
 
-const BOARD_LAYOUT: Record<
-  BoardId,
-  { pos: V3; size: [number, number]; tex: [number, number] }
-> = {
-  ask: { pos: [0, 3.5, WALL_Z], size: [3.4, 1.0], tex: [1428, 420] },
-  lesson: { pos: [-0.95, 2.3, WALL_Z], size: [1.7, 1.05], tex: [714, 441] },
-  progress: { pos: [0.95, 2.3, WALL_Z], size: [1.7, 1.05], tex: [714, 441] },
+interface BoardSpec {
+  pos: V3
+  rot: V3
+  normal: V3
+  size: [number, number]
+  tex: [number, number]
+  yaw: number
+  title: string
 }
 
-/* ---------------- camera ---------------- */
+const BOARD_LAYOUT: Record<BoardId, BoardSpec> = {
+  // Center (back) wall: Ask a question
+  ask: {
+    pos: [0, 2.95, BACK_WALL_Z],
+    rot: [0, 0, 0],
+    normal: [0, 0, 1],
+    size: [3.6, 2.35],
+    tex: [1440, 940],
+    yaw: 0,
+    title: 'Center Wall · Ask a Question',
+  },
+  // Left wall: Active lesson & practice
+  lesson: {
+    pos: [-SIDE_WALL_X, 2.65, 0.4],
+    rot: [0, Math.PI / 2, 0],
+    normal: [1, 0, 0],
+    size: [3.6, 2.35],
+    tex: [1440, 940],
+    yaw: -1.2,
+    title: 'Left Wall · Lesson & Practice',
+  },
+  // Right wall: Progress & score
+  progress: {
+    pos: [SIDE_WALL_X, 2.65, 0.4],
+    rot: [0, -Math.PI / 2, 0],
+    normal: [-1, 0, 0],
+    size: [3.4, 2.2],
+    tex: [1360, 880],
+    yaw: 1.2,
+    title: 'Right Wall · Your Progress',
+  },
+}
+
+/* ---------------- camera (stays strictly inside the room) ---------------- */
 
 interface Pose {
   px: number
@@ -54,136 +95,288 @@ interface Pose {
   lz: number
 }
 
-function poseFor(target: BoardId | 'entry' | null, aspect: number, fov: number): Pose {
+function poseForBoard(target: BoardId, aspect: number, fov: number): Pose {
+  const b = BOARD_LAYOUT[target]
   const tanH = Math.tan(THREE.MathUtils.degToRad(fov) / 2)
-  if (target && target !== 'entry') {
-    const b = BOARD_LAYOUT[target]
-    const dist = Math.max((b.size[1] * 1.3) / (2 * tanH), (b.size[0] * 1.2) / (2 * tanH * aspect))
-    return { px: b.pos[0], py: b.pos[1], pz: WALL_Z + dist, lx: b.pos[0], ly: b.pos[1], lz: WALL_Z }
+  const rawDist = Math.max(
+    (b.size[1] * 1.2) / (2 * tanH),
+    (b.size[0] * 1.15) / (2 * tanH * aspect)
+  )
+  // Stay comfortably inside the room walls
+  const dist = THREE.MathUtils.clamp(rawDist, 2.8, 4.4)
+  return {
+    px: b.pos[0] + b.normal[0] * dist,
+    py: b.pos[1] + b.normal[1] * dist,
+    pz: b.pos[2] + b.normal[2] * dist,
+    lx: b.pos[0],
+    ly: b.pos[1],
+    lz: b.pos[2],
   }
-  // Hub: fit the boards by width on phones, the whole wall by height on wide screens
-  const dist = Math.max(4.6 / (2 * tanH), 3.9 / (2 * tanH * aspect))
-  const k = target === 'entry' ? 0.55 : 1
-  return { px: 0, py: 2.9, pz: WALL_Z + dist * k, lx: 0, ly: 2.0, lz: WALL_Z }
 }
 
 function RoomRig({ from, focus }: { from: RoomSceneProps['from']; focus: BoardId | null }) {
-  const look = useRef(new THREE.Vector3())
+  const look = useRef(new THREE.Vector3(0, 2.4, BACK_WALL_Z))
   const ready = useRef(false)
+  const { gl } = useThree()
 
-  useFrame(({ camera, size, pointer }, delta) => {
+  // Camera stands inside the room at (0, 2.55, zoomZ) and pans its view left/right
+  const view = useRef({ yaw: 0, pitch: 0.02, zoomZ: 2.5 })
+  const pointers = useRef(new Map<number, { x: number; y: number }>())
+  const pinchDistance = useRef<number | null>(null)
+  const focusRef = useRef(focus)
+
+  // Remember which wall you were facing when you step back to the room
+  useEffect(() => {
+    if (focus) {
+      view.current.yaw = BOARD_LAYOUT[focus].yaw
+      view.current.pitch = 0.02
+    }
+    focusRef.current = focus
+  }, [focus])
+
+  useEffect(() => {
+    const canvas = gl.domElement
+
+    const pointerDistance = () => {
+      const values = [...pointers.current.values()]
+      if (values.length < 2) return null
+      return Math.hypot(values[0].x - values[1].x, values[0].y - values[1].y)
+    }
+
+    const onPointerDown = (event: PointerEvent) => {
+      if (focusRef.current) return
+      pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY })
+      pinchDistance.current = pointerDistance()
+    }
+
+    const onPointerMove = (event: PointerEvent) => {
+      if (focusRef.current || !pointers.current.has(event.pointerId)) return
+      const previous = pointers.current.get(event.pointerId)!
+      pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY })
+
+      if (pointers.current.size >= 2) {
+        const nextDistance = pointerDistance()
+        if (nextDistance !== null && pinchDistance.current !== null) {
+          const delta = (pinchDistance.current - nextDistance) * 0.008
+          view.current.zoomZ = THREE.MathUtils.clamp(view.current.zoomZ + delta, 1.2, 3.2)
+        }
+        pinchDistance.current = nextDistance
+        return
+      }
+
+      const dx = event.clientX - previous.x
+      const dy = event.clientY - previous.y
+      // Pan smoothly across Left (-1.35 rad), Center (0), and Right (+1.35 rad) walls
+      view.current.yaw = THREE.MathUtils.clamp(view.current.yaw - dx * 0.0045, -1.35, 1.35)
+      view.current.pitch = THREE.MathUtils.clamp(view.current.pitch + dy * 0.003, -0.28, 0.32)
+    }
+
+    const onPointerUp = (event: PointerEvent) => {
+      pointers.current.delete(event.pointerId)
+      pinchDistance.current = pointerDistance()
+      if (pointers.current.size < 2) pinchDistance.current = null
+    }
+
+    const onWheel = (event: WheelEvent) => {
+      if (focusRef.current) return
+      event.preventDefault()
+      view.current.zoomZ = THREE.MathUtils.clamp(
+        view.current.zoomZ + event.deltaY * 0.003,
+        1.2,
+        3.2
+      )
+    }
+
+    canvas.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('pointermove', onPointerMove)
+    window.addEventListener('pointerup', onPointerUp)
+    window.addEventListener('pointercancel', onPointerUp)
+    canvas.addEventListener('wheel', onWheel, { passive: false })
+
+    return () => {
+      canvas.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerUp)
+      canvas.removeEventListener('wheel', onWheel)
+    }
+  }, [gl])
+
+  useFrame(({ camera, size }, delta) => {
     const dt = Math.min(delta, 0.05)
     const cam = camera as THREE.PerspectiveCamera
     const aspect = size.width / size.height
-    const goal = poseFor(focus, aspect, cam.fov)
 
     if (!ready.current) {
-      const s = poseFor(from, aspect, cam.fov)
-      cam.position.set(s.px, s.py, s.pz)
-      look.current.set(s.lx, s.ly, s.lz)
+      if (from && from !== 'entry') {
+        const s = poseForBoard(from, aspect, cam.fov)
+        cam.position.set(s.px, s.py, s.pz)
+        look.current.set(s.lx, s.ly, s.lz)
+        view.current.yaw = BOARD_LAYOUT[from].yaw
+      } else {
+        cam.position.set(0, 2.55, from === 'entry' ? 1.4 : view.current.zoomZ)
+        look.current.set(0, 2.45, BACK_WALL_Z)
+      }
       ready.current = true
     }
 
-    const px = focus ? 0 : pointer.x * 0.35
-    const py = focus ? 0 : pointer.y * 0.2
-    const k = focus ? 3.2 : 2.4
-    cam.position.x = damp(cam.position.x, goal.px + px, k, dt)
-    cam.position.y = damp(cam.position.y, goal.py + py, k, dt)
-    cam.position.z = damp(cam.position.z, goal.pz, k, dt)
-    look.current.x = damp(look.current.x, goal.lx, k, dt)
-    look.current.y = damp(look.current.y, goal.ly, k, dt)
-    look.current.z = damp(look.current.z, goal.lz, k, dt)
+    if (focus) {
+      const goal = poseForBoard(focus, aspect, cam.fov)
+      const k = 4.5
+      cam.position.x = damp(cam.position.x, goal.px, k, dt)
+      cam.position.y = damp(cam.position.y, goal.py, k, dt)
+      cam.position.z = damp(cam.position.z, goal.pz, k, dt)
+      look.current.x = damp(look.current.x, goal.lx, k, dt)
+      look.current.y = damp(look.current.y, goal.ly, k, dt)
+      look.current.z = damp(look.current.z, goal.lz, k, dt)
+    } else {
+      const { yaw, pitch, zoomZ } = view.current
+      const camX = 0
+      const camY = 2.55
+      const camZ = zoomZ
+
+      const lookX = camX + Math.sin(yaw) * Math.cos(pitch) * 4.5
+      const lookY = camY + Math.sin(pitch) * 4.5
+      const lookZ = camZ - Math.cos(yaw) * Math.cos(pitch) * 4.5
+
+      cam.position.x = damp(cam.position.x, camX, 4, dt)
+      cam.position.y = damp(cam.position.y, camY, 4, dt)
+      cam.position.z = damp(cam.position.z, camZ, 4, dt)
+      look.current.x = damp(look.current.x, lookX, 5, dt)
+      look.current.y = damp(look.current.y, lookY, 5, dt)
+      look.current.z = damp(look.current.z, lookZ, 5, dt)
+    }
+
     cam.lookAt(look.current)
   })
+
   return null
 }
 
-/* ---------------- board faces ---------------- */
+/* ---------------- whiteboard faces (crisp black text on white) ---------------- */
 
-function frame(ctx: CanvasRenderingContext2D, w: number, h: number, bg: string, line: string) {
-  ctx.fillStyle = bg
+function whiteboardFrame(ctx: CanvasRenderingContext2D, w: number, h: number) {
+  ctx.fillStyle = '#ffffff'
   ctx.fillRect(0, 0, w, h)
-  ctx.strokeStyle = line
-  ctx.lineWidth = 6
-  ctx.strokeRect(14, 14, w - 28, h - 28)
+  ctx.strokeStyle = '#cbd5e1'
+  ctx.lineWidth = 10
+  ctx.strokeRect(20, 20, w - 40, h - 40)
+}
+
+function drawActionPill(ctx: CanvasRenderingContext2D, x: number, y: number, text: string) {
+  ctx.font = `700 44px ${FONT_BODY}`
+  const padX = 36
+  const pillW = ctx.measureText(text).width + padX * 2
+  const pillH = 84
+  ctx.fillStyle = '#000000'
+  ctx.beginPath()
+  ctx.roundRect(x, y - pillH / 2, pillW, pillH, 42)
+  ctx.fill()
+  ctx.fillStyle = '#ffffff'
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'middle'
+  ctx.fillText(text, x + padX, y)
 }
 
 function drawAsk(ctx: CanvasRenderingContext2D, w: number, h: number) {
-  frame(ctx, w, h, CHALK, 'rgba(223,239,242,0.18)')
+  whiteboardFrame(ctx, w, h)
   ctx.textAlign = 'left'
   ctx.textBaseline = 'middle'
-  ctx.fillStyle = '#eaf5f7'
-  ctx.font = `700 ${h * 0.28}px ${FONT_DISPLAY}`
-  ctx.fillText('Ask a question', w * 0.06, h * 0.4)
-  ctx.fillStyle = AMBER
-  ctx.font = `500 ${h * 0.12}px ${FONT_BODY}`
-  ctx.fillText('Type it or snap a photo.', w * 0.06, h * 0.72)
+  ctx.fillStyle = '#334155'
+  ctx.font = `700 ${h * 0.055}px ${FONT_BODY}`
+  ctx.fillText('CENTER WALL', w * 0.08, h * 0.16)
+
+  ctx.fillStyle = '#000000'
+  ctx.font = `700 ${h * 0.135}px ${FONT_DISPLAY}`
+  ctx.fillText('Ask a question', w * 0.08, h * 0.36)
+
+  ctx.fillStyle = '#1e293b'
+  ctx.font = `500 ${h * 0.07}px ${FONT_BODY}`
+  ctx.fillText('Type a question, pick a subject, or snap a photo.', w * 0.08, h * 0.55)
+
+  drawActionPill(ctx, w * 0.08, h * 0.78, 'Tap to Ask or Upload Photo →')
 }
 
 function drawLesson(ctx: CanvasRenderingContext2D, w: number, h: number, topic: string | null) {
+  whiteboardFrame(ctx, w, h)
   ctx.textAlign = 'left'
   ctx.textBaseline = 'middle'
+  ctx.fillStyle = '#334155'
+  ctx.font = `700 ${h * 0.055}px ${FONT_BODY}`
+  ctx.fillText('LEFT WALL · LESSON & PRACTICE', w * 0.08, h * 0.16)
+
   if (topic) {
-    frame(ctx, w, h, CHALK, 'rgba(223,239,242,0.18)')
-    ctx.fillStyle = AMBER
-    ctx.font = `500 ${h * 0.1}px ${FONT_BODY}`
-    ctx.fillText('Continue lesson', w * 0.08, h * 0.2)
-    ctx.fillStyle = '#eaf5f7'
-    ctx.font = `700 ${h * 0.15}px ${FONT_DISPLAY}`
+    ctx.fillStyle = '#000000'
+    ctx.font = `700 ${h * 0.11}px ${FONT_DISPLAY}`
     const lines = wrapLines(ctx, topic, w * 0.84, 3)
-    lines.forEach((l, i) => ctx.fillText(l, w * 0.08, h * (0.4 + i * 0.19)))
+    lines.forEach((l, i) => ctx.fillText(l, w * 0.08, h * (0.36 + i * 0.14)))
+    drawActionPill(ctx, w * 0.08, h * 0.82, 'Tap to Open Lesson →')
   } else {
-    frame(ctx, w, h, '#17343e', 'rgba(223,239,242,0.08)')
-    ctx.fillStyle = 'rgba(234,245,247,0.5)'
-    ctx.font = `700 ${h * 0.16}px ${FONT_DISPLAY}`
-    ctx.fillText('No lesson yet', w * 0.08, h * 0.42)
-    ctx.font = `500 ${h * 0.095}px ${FONT_BODY}`
-    ctx.fillText('Ask a question first.', w * 0.08, h * 0.62)
+    ctx.fillStyle = '#000000'
+    ctx.font = `700 ${h * 0.12}px ${FONT_DISPLAY}`
+    ctx.fillText('No active lesson yet', w * 0.08, h * 0.38)
+
+    ctx.fillStyle = '#1e293b'
+    ctx.font = `500 ${h * 0.068}px ${FONT_BODY}`
+    ctx.fillText('Ask a question on the center wall to start.', w * 0.08, h * 0.56)
+
+    drawActionPill(ctx, w * 0.08, h * 0.78, 'Tap to View →')
   }
 }
 
 function drawProgress(ctx: CanvasRenderingContext2D, w: number, h: number, streak: number, xp: number) {
-  ctx.fillStyle = '#f6f8fa'
-  ctx.fillRect(0, 0, w, h)
-  ctx.fillStyle = 'rgba(239,111,108,0.45)'
-  ctx.fillRect(w * 0.05, 0, 4, h)
-  ctx.strokeStyle = 'rgba(15,23,42,0.12)'
-  ctx.lineWidth = 3
+  whiteboardFrame(ctx, w, h)
+  ctx.fillStyle = '#ef6f6c'
+  ctx.fillRect(w * 0.055, 28, 8, h - 56)
+
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'middle'
+  ctx.fillStyle = '#334155'
+  ctx.font = `700 ${h * 0.06}px ${FONT_BODY}`
+  ctx.fillText('RIGHT WALL · YOUR PROGRESS', w * 0.1, h * 0.16)
+
+  ctx.strokeStyle = '#cbd5e1'
+  ctx.lineWidth = 4
   ctx.beginPath()
-  ctx.moveTo(w * 0.54, h * 0.2)
-  ctx.lineTo(w * 0.54, h * 0.8)
+  ctx.moveTo(w * 0.52, h * 0.28)
+  ctx.lineTo(w * 0.52, h * 0.78)
   ctx.stroke()
 
   ctx.textAlign = 'center'
-  ctx.textBaseline = 'middle'
   const col = (cx: number, big: string, label: string) => {
-    ctx.fillStyle = '#0f172a'
-    ctx.font = `700 ${h * 0.3}px ${FONT_DISPLAY}`
-    ctx.fillText(big, cx, h * 0.45)
-    ctx.fillStyle = '#475569'
-    ctx.font = `500 ${h * 0.1}px ${FONT_BODY}`
-    ctx.fillText(label, cx, h * 0.74)
+    ctx.fillStyle = '#000000'
+    ctx.font = `700 ${h * 0.24}px ${FONT_DISPLAY}`
+    ctx.fillText(big, cx, h * 0.49)
+    ctx.fillStyle = '#1e293b'
+    ctx.font = `600 ${h * 0.072}px ${FONT_BODY}`
+    ctx.fillText(label, cx, h * 0.72)
   }
   col(w * 0.3, String(streak), 'day streak')
-  col(w * 0.76, String(xp), 'XP')
+  col(w * 0.75, String(xp), 'total XP')
+
+  ctx.fillStyle = '#000000'
+  ctx.font = `600 ${h * 0.055}px ${FONT_BODY}`
+  ctx.fillText('Tap board for details →', w * 0.52, h * 0.89)
 }
 
-/* ---------------- boards ---------------- */
+/* ---------------- 3D wall board mesh ---------------- */
 
 function Board({
   id,
   texture,
   interactive,
   pulse,
+  isFocused,
   onPick,
 }: {
   id: BoardId
   texture: THREE.Texture
   interactive: boolean
   pulse: boolean
+  isFocused: boolean
   onPick: (id: BoardId) => void
 }) {
-  const { pos, size } = BOARD_LAYOUT[id]
+  const { pos, rot, size } = BOARD_LAYOUT[id]
   const group = useRef<THREE.Group>(null)
   const frameMat = useRef<THREE.MeshStandardMaterial>(null)
   const hover = useRef(false)
@@ -198,10 +391,12 @@ function Board({
   useFrame((state, delta) => {
     const dt = Math.min(delta, 0.05)
     if (group.current) {
-      group.current.scale.setScalar(damp(group.current.scale.x, hover.current ? 1.04 : 1, 10, dt))
+      const targetScale = !isFocused && hover.current ? 1.02 : 1
+      group.current.scale.setScalar(damp(group.current.scale.x, targetScale, 10, dt))
     }
     if (frameMat.current) {
-      frameMat.current.emissiveIntensity = pulse ? 0.35 + 0.3 * Math.sin(state.clock.elapsedTime * 2.2) : 0
+      frameMat.current.emissiveIntensity =
+        pulse && !isFocused ? 0.3 + 0.25 * Math.sin(state.clock.elapsedTime * 2.2) : 0
     }
   })
 
@@ -209,8 +404,9 @@ function Board({
     <group
       ref={group}
       position={pos}
+      rotation={rot}
       onPointerOver={(e) => {
-        if (!interactive) return
+        if (!interactive || isFocused) return
         e.stopPropagation()
         hover.current = true
         document.body.style.cursor = 'pointer'
@@ -220,15 +416,24 @@ function Board({
         document.body.style.cursor = 'auto'
       }}
       onClick={(e) => {
-        if (!interactive) return
+        if (!interactive || isFocused || e.delta > 10) return
         e.stopPropagation()
         onPick(id)
       }}
     >
+      {/* Wooden frame */}
       <mesh position={[0, 0, 0.02]}>
-        <boxGeometry args={[size[0] + 0.14, size[1] + 0.14, 0.06]} />
-        <meshStandardMaterial ref={frameMat} color={WOOD} roughness={0.8} emissive={AMBER} emissiveIntensity={0} />
+        <boxGeometry args={[size[0] + 0.16, size[1] + 0.16, 0.06]} />
+        <meshStandardMaterial
+          ref={frameMat}
+          color={WOOD}
+          roughness={0.8}
+          emissive={AMBER}
+          emissiveIntensity={0}
+        />
       </mesh>
+
+      {/* Whiteboard face */}
       <mesh position={[0, 0, 0.06]}>
         <planeGeometry args={size} />
         <meshBasicMaterial map={texture} toneMapped={false} />
@@ -239,7 +444,14 @@ function Board({
 
 /* ---------------- room ---------------- */
 
-function Room({ mood, streak, xp, topic, onBoard }: Pick<RoomSceneProps, 'mood' | 'streak' | 'xp' | 'topic' | 'onBoard'>) {
+function Room({
+  mood,
+  streak,
+  xp,
+  topic,
+  focus,
+  onBoard,
+}: Pick<RoomSceneProps, 'mood' | 'streak' | 'xp' | 'topic' | 'focus' | 'onBoard'>) {
   const fonts = useFontsReady()
   const hasLesson = topic !== null
 
@@ -259,17 +471,40 @@ function Room({ mood, streak, xp, topic, onBoard }: Pick<RoomSceneProps, 'mood' 
 
   return (
     <group>
-      {/* shell: wide enough that landscape screens never see the edge */}
-      <Box p={[0, -0.1, 0.5]} s={[14, 0.2, 6]} c="#8a5d3b" />
-      <Box p={[0, 2.4, -2.6]} s={[14, 4.8, 0.2]} c={WALL} />
-      <Box p={[0, 0.01, -0.6]} s={[3.6, 0.02, 2.4]} c="#cf6679" />
+      {/* Room shell: 3 walls surrounding the study desk */}
+      <Box p={[0, -0.1, 0.6]} s={[11.4, 0.2, 6.6]} c="#8a5d3b" />
+      <Box p={[0, 2.4, -2.6]} s={[11.4, 4.8, 0.2]} c={WALL} />
+      <Box p={[-5.6, 2.4, 0.6]} s={[0.2, 4.8, 6.4]} c="#27535f" />
+      <Box p={[5.6, 2.4, 0.6]} s={[0.2, 4.8, 6.4]} c="#27535f" />
+      <Box p={[0, 0.01, -0.4]} s={[3.8, 0.02, 2.6]} c="#cf6679" />
 
-      {/* the three wall boards = the menu */}
-      <Board id="ask" texture={ask} interactive pulse={!hasLesson} onPick={onBoard} />
-      <Board id="lesson" texture={lesson} interactive={hasLesson} pulse={hasLesson} onPick={onBoard} />
-      <Board id="progress" texture={progress} interactive={false} pulse={false} onPick={onBoard} />
+      {/* All 3 walls are clickable whiteboards */}
+      <Board
+        id="ask"
+        texture={ask}
+        interactive
+        pulse={!hasLesson}
+        isFocused={focus === 'ask'}
+        onPick={onBoard}
+      />
+      <Board
+        id="lesson"
+        texture={lesson}
+        interactive
+        pulse={hasLesson}
+        isFocused={focus === 'lesson'}
+        onPick={onBoard}
+      />
+      <Board
+        id="progress"
+        texture={progress}
+        interactive
+        pulse={false}
+        isFocused={focus === 'progress'}
+        onPick={onBoard}
+      />
 
-      {/* desk + owl */}
+      {/* Desk + owl */}
       <Box p={[0, 0.85, -1.2]} s={[2.4, 0.12, 1.0]} c={WOOD} />
       {([[-1.1, -1.6], [1.1, -1.6], [-1.1, -0.8], [1.1, -0.8]] as const).map(([x, z]) => (
         <Box key={`${x}${z}`} p={[x, 0.4, z]} s={[0.1, 0.8, 0.1]} c="#a06f3f" />
@@ -280,23 +515,126 @@ function Room({ mood, streak, xp, topic, onBoard }: Pick<RoomSceneProps, 'mood' 
       <Lamp position={[-0.9, 0.91, -1.4]} />
       <Owl mood={mood} position={[0, 0.91, -1.1]} scale={0.95} />
 
-      {/* set dressing (wide screens only see these) */}
-      <Plant position={[-2.0, 0, -1.4]} grow={grow} />
-      <Bookshelf position={[4.75, 0, -2.2]} />
-      <Box p={[-4.6, 2.4, -2.47]} s={[1.5, 1.6, 0.06]} c={WOOD} />
-      <Box p={[-4.6, 2.4, -2.43]} s={[1.3, 1.4, 0.03]} c="#ffd08a" glow="#ffd08a" glowAmount={0.9} />
+      {/* Set dressing */}
+      <Plant position={[-2.2, 0, -1.4]} grow={grow} />
+      <Bookshelf position={[4.1, 0, -2.2]} />
+      <Box p={[-3.9, 2.4, -2.47]} s={[1.5, 1.6, 0.06]} c={WOOD} />
+      <Box p={[-3.9, 2.4, -2.43]} s={[1.3, 1.4, 0.03]} c="#ffd08a" glow="#ffd08a" glowAmount={0.9} />
     </group>
   )
 }
 
-export function RoomScene({ mood, streak, xp, topic, from, focus, onBoard }: RoomSceneProps) {
+export function RoomScene({
+  mood,
+  streak,
+  xp,
+  topic,
+  from,
+  focus,
+  onBoard,
+  onBack,
+  askContent,
+  lessonContent,
+  progressContent,
+}: RoomSceneProps) {
+  const activeContent =
+    focus === 'ask'
+      ? askContent
+      : focus === 'lesson'
+        ? lessonContent
+        : focus === 'progress'
+          ? progressContent
+          : null
+
   return (
-    <Canvas style={CANVAS_STYLE} dpr={[1, 1.5]} gl={GL} camera={{ position: [0, 2.9, 7], fov: 45 }}>
-      {/* Light levels: if the room looks too dark or bright, tune these two numbers */}
-      <ambientLight intensity={1.6} color="#9fc4d6" />
-      <directionalLight position={[3, 5, 4]} intensity={2.2} color="#ffe3b8" />
-      <RoomRig from={from} focus={focus} />
-      <Room mood={mood} streak={streak} xp={xp} topic={topic} onBoard={onBoard} />
-    </Canvas>
+    <>
+      <Canvas
+        style={{ ...CANVAS_STYLE, touchAction: 'none' }}
+        dpr={[1, 1.5]}
+        gl={GL}
+        camera={{ position: [0, 2.55, 2.5], fov: 50 }}
+      >
+        <ambientLight intensity={1.7} color="#b8d6e3" />
+        <directionalLight position={[3, 5, 4]} intensity={2.2} color="#ffe3b8" />
+        <RoomRig from={from} focus={focus} />
+        <Room
+          mood={mood}
+          streak={streak}
+          xp={xp}
+          topic={topic}
+          focus={focus}
+          onBoard={onBoard}
+        />
+      </Canvas>
+
+      {/* Focused wall whiteboard: native DOM so typing, scrolling, and photo uploads always work */}
+      {focus && activeContent && (
+        <div className="absolute inset-0 z-10 flex items-center justify-center p-3 pb-16 sm:p-6 sm:pb-20 pointer-events-none">
+          <div className="pointer-events-auto w-full max-w-2xl max-h-full flex flex-col rounded-2xl bg-white text-black shadow-2xl border-4 border-[#a06f3f] overflow-hidden">
+            {/* Whiteboard header bar */}
+            <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-slate-100 border-b border-slate-300 shrink-0">
+              <span className="text-xs font-bold uppercase tracking-wider text-black">
+                {BOARD_LAYOUT[focus].title}
+              </span>
+              {onBack && (
+                <button
+                  type="button"
+                  onClick={onBack}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-black hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  Back to Room
+                </button>
+              )}
+            </div>
+
+            {/* Scrollable whiteboard content */}
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 text-black">
+              {activeContent}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom wall switcher */}
+      <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 rounded-full bg-white/95 border border-slate-300 px-2 py-1.5 shadow-md backdrop-blur">
+        {focus && onBack && (
+          <button
+            type="button"
+            onClick={onBack}
+            className="px-3 py-1 rounded-full bg-black text-white text-xs font-semibold cursor-pointer"
+          >
+            ← Room
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => onBoard('lesson')}
+          className={`px-3 py-1 rounded-full text-xs font-semibold transition cursor-pointer ${
+            focus === 'lesson' ? 'bg-indigo-600 text-white' : 'text-black hover:bg-slate-200'
+          }`}
+        >
+          Left · Lesson
+        </button>
+        <button
+          type="button"
+          onClick={() => onBoard('ask')}
+          className={`px-3 py-1 rounded-full text-xs font-semibold transition cursor-pointer ${
+            focus === 'ask' ? 'bg-indigo-600 text-white' : 'text-black hover:bg-slate-200'
+          }`}
+        >
+          Center · Ask
+        </button>
+        <button
+          type="button"
+          onClick={() => onBoard('progress')}
+          className={`px-3 py-1 rounded-full text-xs font-semibold transition cursor-pointer ${
+            focus === 'progress' ? 'bg-indigo-600 text-white' : 'text-black hover:bg-slate-200'
+          }`}
+        >
+          Right · Progress
+        </button>
+      </div>
+    </>
   )
 }

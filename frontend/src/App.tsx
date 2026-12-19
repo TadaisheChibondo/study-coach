@@ -42,8 +42,10 @@ export default function App() {
   const [solving, setSolving] = useState(false)
   const [solveError, setSolveError] = useState<string | null>(null)
 
-  // Navigation: the room is home; boards lead to the ask and lesson views
+  // 2D fallback navigation (used only when 3D is toggled off)
   const [view, setView] = useState<View>('room')
+
+  // 3D room camera state: null = room hub, BoardId = zoomed onto that wall
   const [roomFrom, setRoomFrom] = useState<BoardId | 'entry' | null>(null)
   const [focus, setFocus] = useState<BoardId | null>(null)
 
@@ -80,7 +82,6 @@ export default function App() {
 
   async function handleLogin(enteredPin: string, onVerified?: () => void) {
     const me = await fetchMe(enteredPin)
-    // Let the door-opening animation play before swapping screens
     onVerified?.()
     if (fx.enabled) await new Promise((r) => setTimeout(r, 1300))
     sessionStorage.setItem(STORAGE_KEY, enteredPin)
@@ -116,19 +117,17 @@ export default function App() {
     window.history.replaceState({}, '', next === 'dashboard' ? '/dashboard' : '/')
   }
 
-  /** Tapping a wall board: fly the camera into it, then swap to that view. */
+  /** Tapping any of the 3 wall boards smoothly flies the camera straight to it. */
   function handleBoard(id: BoardId) {
-    if (focus || id === 'progress') return
-    if (id === 'lesson' && !session) return
+    setRoomFrom(id)
     setFocus(id)
-    window.setTimeout(() => {
-      setRoomFrom(id)
-      setFocus(null)
-      setView(id)
-    }, 650)
   }
 
-  function goRoom() {
+  function handleBackToRoom() {
+    setFocus(null)
+  }
+
+  function goRoom2d() {
     setRoomFrom(view === 'lesson' ? 'lesson' : 'ask')
     setView('room')
   }
@@ -149,7 +148,11 @@ export default function App() {
     try {
       const res = await solveQuestion(pin, payload)
       setSession(res)
-      setView('lesson')
+      if (fx.enabled) {
+        setFocus('lesson') // Fly camera to the Left Wall
+      } else {
+        setView('lesson')
+      }
       setMood('happy', 2200)
     } catch (err) {
       setSolveError(
@@ -191,19 +194,135 @@ export default function App() {
   }
 
   const isDashboardMode = profile.role === 'admin' && adminView === 'dashboard'
-  const dark = !isDashboardMode // admin dashboard keeps the plain light theme
+  const dark = !isDashboardMode
   const firstName = profile.display_name.split(' ')[0]
   const streak = profile.current_streak ?? 0
   const xp = profile.total_xp ?? 0
   const topic = session?.topic ?? null
-  const hub3d = dark && fx.enabled && view === 'room'
-  const showDock = dark && fx.enabled && view !== 'room'
+  const hub3d = dark && fx.enabled
+  const showDock = false
+
+  // Center Wall: Question input + error banner
+  const askWallContent = (
+    <div className="space-y-3 text-black">
+      {solveError && (
+        <div className="rounded-lg bg-rose-50 border border-rose-300 p-2.5 text-xs font-medium text-rose-900">
+          {solveError}
+        </div>
+      )}
+      <QuestionInput pin={pin} solving={solving} onSolve={handleSolve} />
+    </div>
+  )
+
+  // Left Wall: Active lesson & practice (or clean empty state)
+  const lessonWallContent = session ? (
+    <div className="space-y-4 text-black">
+      <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+        <span className="text-xs font-bold uppercase tracking-wider text-black">
+          Active Lesson
+        </span>
+        <button
+          type="button"
+          onClick={() => {
+            setSession(null)
+            setFocus('ask')
+          }}
+          className="inline-flex items-center gap-1 text-xs font-semibold text-black hover:underline cursor-pointer"
+        >
+          <RotateCcw className="w-3.5 h-3.5" />
+          New question
+        </button>
+      </div>
+
+      <TutorCard subject={activeSubject} session={session} />
+
+      <PracticeLoop
+        key={session.session_id}
+        pin={pin}
+        sessionId={session.session_id}
+        subject={activeSubject}
+        questions={session.practice_questions}
+        onStatsUpdate={handleStatsUpdate}
+        onFinishSession={() => {
+          setSession(null)
+          setFocus('progress') // Fly to Right Wall to see updated XP
+        }}
+        onMood={setMood}
+      />
+    </div>
+  ) : (
+    <div className="h-full flex flex-col items-center justify-center text-center p-6 space-y-3 text-black">
+      <h2 className="font-display text-xl font-bold text-black">
+        No active lesson yet
+      </h2>
+      <p className="text-sm text-slate-800 max-w-xs">
+        Head to the center wall to type a question or snap a photo of your notebook.
+      </p>
+      <button
+        type="button"
+        onClick={() => setFocus('ask')}
+        className="px-4 py-2 rounded-lg bg-black hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+      >
+        Go to Center Wall (Ask)
+      </button>
+    </div>
+  )
+
+  // Right Wall: Progress, streak & quick navigation
+  const progressWallContent = (
+    <div className="h-full flex flex-col justify-between p-3 text-black space-y-4">
+      <div className="border-b border-slate-200 pb-3">
+        <p className="text-xs font-bold uppercase tracking-wider text-slate-700">
+          Student Progress
+        </p>
+        <h2 className="font-display text-xl font-bold text-black mt-0.5">
+          Hey {firstName}!
+        </h2>
+        <p className="text-xs text-slate-800">
+          {profile.role === 'admin'
+            ? 'Admin Test Mode'
+            : `${profile.grade_level} • ${profile.syllabus}`}
+        </p>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <div className="rounded-xl bg-amber-50 border border-amber-300 p-4 text-center">
+          <Flame className="w-5 h-5 text-amber-600 mx-auto mb-1" />
+          <p className="font-display text-3xl font-bold text-black">{streak}</p>
+          <p className="text-xs font-semibold text-black mt-0.5">Day Streak</p>
+        </div>
+        <div className="rounded-xl bg-indigo-50 border border-indigo-300 p-4 text-center">
+          <Trophy className="w-5 h-5 text-indigo-700 mx-auto mb-1" />
+          <p className="font-display text-3xl font-bold text-black">{xp}</p>
+          <p className="text-xs font-semibold text-black mt-0.5">Total XP</p>
+        </div>
+      </div>
+
+      <div className="rounded-xl bg-slate-100 border border-slate-300 p-3 flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-700">
+            Current Topic
+          </p>
+          <p className="text-sm font-semibold text-black truncate">
+            {topic ?? 'Ready for a new question'}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setFocus(topic ? 'lesson' : 'ask')}
+          className="px-3 py-1.5 rounded-lg bg-black hover:bg-slate-800 text-white text-xs font-semibold shrink-0 cursor-pointer"
+        >
+          {topic ? 'Resume' : 'Ask'}
+        </button>
+      </div>
+    </div>
+  )
 
   const backBar = (
     <div className="flex items-center justify-between">
       <button
         type="button"
-        onClick={goRoom}
+        onClick={goRoom2d}
         className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-300 hover:text-amber-200 cursor-pointer"
       >
         <ArrowLeft className="w-3.5 h-3.5" />
@@ -229,11 +348,11 @@ export default function App() {
     <div
       className={`min-h-dvh ${
         dark ? 'room' : 'bg-slate-50'
-      } ${hub3d ? 'flex flex-col' : dark ? 'pb-28' : 'pb-12'}`}
+      } ${hub3d ? 'flex flex-col h-dvh overflow-hidden' : dark ? 'pb-28' : 'pb-12'}`}
     >
       {/* Top bar */}
       <header
-        className={`sticky top-0 z-10 backdrop-blur border-b ${
+        className={`sticky top-0 z-20 backdrop-blur border-b ${
           dark
             ? 'bg-[#0a1b22]/80 border-white/10'
             : 'bg-white/90 border-slate-200'
@@ -330,7 +449,7 @@ export default function App() {
       </header>
 
       {hub3d ? (
-        /* The room: boards on the wall are the menu */
+        /* 3D Study Room: all three walls host live interactive boards */
         <div className="relative flex-1 min-h-0">
           <RoomHub
             mood={mood}
@@ -340,18 +459,23 @@ export default function App() {
             from={roomFrom}
             focus={focus}
             onBoard={handleBoard}
+            onBack={handleBackToRoom}
+            askContent={askWallContent}
+            lessonContent={lessonWallContent}
+            progressContent={progressWallContent}
           />
 
-          {/* same options for keyboard and screen-reader users */}
+          {/* Keyboard / screen-reader shortcuts */}
           <div className="sr-only">
             <button type="button" onClick={() => handleBoard('ask')}>
-              Ask a question
+              Focus center wall: Ask a question
             </button>
-            {topic && (
-              <button type="button" onClick={() => handleBoard('lesson')}>
-                Continue lesson: {topic}
-              </button>
-            )}
+            <button type="button" onClick={() => handleBoard('lesson')}>
+              Focus left wall: {topic ? `Lesson: ${topic}` : 'Lesson'}
+            </button>
+            <button type="button" onClick={() => handleBoard('progress')}>
+              Focus right wall: Progress
+            </button>
           </div>
 
           {roomFrom === 'entry' && (
@@ -395,21 +519,23 @@ export default function App() {
               {view === 'lesson' && session && (
                 <>
                   {backBar}
-                  <TutorCard subject={activeSubject} session={session} />
-                  <PracticeLoop
-                    key={session.session_id}
-                    pin={pin}
-                    sessionId={session.session_id}
-                    subject={activeSubject}
-                    questions={session.practice_questions}
-                    onStatsUpdate={handleStatsUpdate}
-                    onFinishSession={() => {
-                      setSession(null)
-                      setRoomFrom('lesson')
-                      setView('room')
-                    }}
-                    onMood={setMood}
-                  />
+                  <div className="space-y-4 text-black">
+                    <TutorCard subject={activeSubject} session={session} />
+                    <PracticeLoop
+                      key={session.session_id}
+                      pin={pin}
+                      sessionId={session.session_id}
+                      subject={activeSubject}
+                      questions={session.practice_questions}
+                      onStatsUpdate={handleStatsUpdate}
+                      onFinishSession={() => {
+                        setSession(null)
+                        setRoomFrom('lesson')
+                        setView('room')
+                      }}
+                      onMood={setMood}
+                    />
+                  </div>
                 </>
               )}
             </>

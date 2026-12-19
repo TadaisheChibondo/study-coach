@@ -2,6 +2,7 @@ import os
 from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional
 from urllib.parse import quote_plus
+import traceback
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
@@ -153,18 +154,29 @@ def who_am_i(role: str = Depends(get_role_from_pin)):
 
 
 @app.post("/api/ocr", response_model=OCRResult)
+@app.post("/api/ocr", response_model=OCRResult)
 async def extract_question_from_image(
     file: UploadFile = File(...),
     role: str = Depends(get_role_from_pin),
 ):
-    if file.content_type not in {"image/jpeg", "image/png", "image/webp"}:
+    content_type = (file.content_type or "image/jpeg").lower()
+    if content_type == "image/jpg":
+        content_type = "image/jpeg"
+
+    if content_type not in {"image/jpeg", "image/png", "image/webp"}:
         raise HTTPException(
-            status_code=400, detail="Upload a JPG, PNG, or WEBP image."
+            status_code=400,
+            detail=f"Unsupported image type ({content_type}). Upload a JPG, PNG, or WEBP image.",
         )
 
     image_bytes = await file.read()
-    if len(image_bytes) > 5 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="Image must be under 5 MB.")
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded image was empty.")
+    if len(image_bytes) > 4 * 1024 * 1024:
+        raise HTTPException(
+            status_code=400,
+            detail="Image is too large even after compression. Try cropping closer to the question.",
+        )
 
     prompt = (
         "Read this student's notebook or textbook question carefully. "
@@ -175,20 +187,30 @@ async def extract_question_from_image(
         "Flag any blurry symbol in confidence_note."
     )
 
-    resp = gemini_client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=[
-            prompt,
-            types.Part.from_bytes(data=image_bytes, mime_type=file.content_type),
-        ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=OCRResult,
-            temperature=0.0,
-        ),
-    )
-    return OCRResult.model_validate_json(resp.text)
-
+    try:
+        resp = gemini_client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[
+                prompt,
+                types.Part.from_bytes(data=image_bytes, mime_type=content_type),
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=OCRResult,
+                temperature=0.0,
+            ),
+        )
+        if not resp.text:
+            raise ValueError("AI returned an empty response. Try a clearer photo.")
+        return OCRResult.model_validate_json(resp.text)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not read photo: {str(exc)[:180]}",
+        )
 
 @app.post("/api/solve")
 def solve_question(req: SolveRequest, role: str = Depends(get_role_from_pin)):
