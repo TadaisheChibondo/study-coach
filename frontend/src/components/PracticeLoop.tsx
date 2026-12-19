@@ -11,6 +11,7 @@ import {
 import { checkPracticeAnswer } from '../api'
 import type { CheckResponse, PracticeQuestion } from '../types'
 import { MathText } from './MathText'
+import type { Mood } from '../scene/mood'
 
 interface PracticeLoopProps {
   pin: string
@@ -19,6 +20,7 @@ interface PracticeLoopProps {
   questions: PracticeQuestion[]
   onStatsUpdate: (totalXp: number, currentStreak: number) => void
   onFinishSession: () => void
+  onMood?: (mood: Mood, resetMs?: number) => void
 }
 
 export function PracticeLoop({
@@ -28,6 +30,7 @@ export function PracticeLoop({
   questions,
   onStatsUpdate,
   onFinishSession,
+  onMood,
 }: PracticeLoopProps) {
   const [index, setIndex] = useState(0)
   const [answer, setAnswer] = useState('')
@@ -42,7 +45,7 @@ export function PracticeLoop({
 
   if (questions.length === 0) {
     return (
-      <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 text-center space-y-3">
+      <div className="paper p-5 text-center space-y-3">
         <p className="text-sm text-slate-600">
           No practice questions were generated for this topic.
         </p>
@@ -59,7 +62,7 @@ export function PracticeLoop({
 
   if (completed) {
     return (
-      <div className="bg-white rounded-2xl shadow-sm border border-emerald-200 p-6 text-center space-y-4">
+      <div className="paper p-6 text-center space-y-4">
         <div className="w-12 h-12 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center mx-auto">
           <Award className="w-6 h-6" />
         </div>
@@ -97,6 +100,7 @@ export function PracticeLoop({
 
     setChecking(true)
     setError(null)
+    onMood?.('thinking')
     try {
       const res = await checkPracticeAnswer(pin, {
         session_id: sessionId,
@@ -110,6 +114,7 @@ export function PracticeLoop({
 
       setResult(res)
       onStatsUpdate(res.total_xp, res.current_streak)
+      onMood?.(res.is_correct ? 'happy' : 'oops', 2500)
 
       if (res.is_correct) {
         setSessionXp((prev) => prev + res.xp_awarded)
@@ -119,6 +124,7 @@ export function PracticeLoop({
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not check answer')
+      onMood?.('idle')
     } finally {
       setChecking(false)
     }
@@ -126,6 +132,7 @@ export function PracticeLoop({
 
   function handleNext() {
     if (index + 1 >= questions.length) {
+      onMood?.('happy', 3500)
       setCompleted(true)
       return
     }
@@ -138,7 +145,7 @@ export function PracticeLoop({
   }
 
   return (
-    <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 space-y-4">
+    <div className="paper p-5 space-y-4">
       <div className="flex items-center justify-between">
         <span className="text-xs font-semibold uppercase tracking-wider text-indigo-600">
           Your Turn — Practice {index + 1} of {questions.length}

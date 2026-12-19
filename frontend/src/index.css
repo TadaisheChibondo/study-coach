@@ -1,8 +1,61 @@
+@import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..800&family=Figtree:wght@400..700&display=swap');
 @import "tailwindcss";
 @import "katex/dist/katex.min.css";
 
+@theme {
+  --font-sans: 'Figtree', ui-sans-serif, system-ui, sans-serif;
+  --font-display: 'Bricolage Grotesque', 'Figtree', ui-sans-serif, system-ui, sans-serif;
+
+  /* Re-tune "indigo" to an ink-teal so every existing indigo class
+     (buttons, labels, badges) matches the room without touching components. */
+  --color-indigo-50: #e8f3f5;
+  --color-indigo-100: #d3e8ec;
+  --color-indigo-200: #a9d0d8;
+  --color-indigo-600: #23707f;
+  --color-indigo-700: #1b5a67;
+  --color-indigo-800: #174a55;
+}
+
 body {
-  @apply bg-slate-50 text-slate-900 antialiased;
+  @apply antialiased;
+  background-color: #0c2029;
+  color: #0f172a;
+}
+
+@layer base {
+  h1, h2, h3 {
+    font-family: var(--font-display);
+  }
+}
+
+@layer components {
+  /* The study room at night: used behind student screens */
+  .room {
+    background-color: #0c2029;
+    background-image:
+      radial-gradient(900px 500px at 50% -10%, rgba(255, 181, 71, 0.14), transparent 60%),
+      linear-gradient(180deg, #123240 0%, #0c2029 100%);
+    color: #e8f1f4;
+  }
+
+  /* Notebook paper: every content card. Dark text stays readable for KaTeX. */
+  .paper {
+    position: relative;
+    background-color: #f6f8fa;
+    border-radius: 1.1rem;
+    color: #0f172a;
+    box-shadow: 0 22px 40px -22px rgba(0, 0, 0, 0.7);
+  }
+  .paper::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0.7rem;
+    width: 2px;
+    background: rgba(239, 111, 108, 0.35);
+    pointer-events: none;
+  }
 }
 
 /* Keep wide display equations scrollable on small phone screens */
@@ -10,4 +63,13 @@ body {
   overflow-x: auto;
   overflow-y: hidden;
   padding: 0.25rem 0;
+}
+
+/* Plays once after login: amber light fades out as you step into the room */
+@keyframes light-fade {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+.light-fade {
+  animation: light-fade 800ms ease-out forwards;
 }

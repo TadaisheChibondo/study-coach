@@ -14,7 +14,7 @@ interface TutorCardProps {
 
 export function TutorCard({ subject, session }: TutorCardProps) {
   return (
-    <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 space-y-4">
+    <div className="paper p-5 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
         <div>
           <span className="text-xs font-semibold uppercase tracking-wider text-indigo-600">

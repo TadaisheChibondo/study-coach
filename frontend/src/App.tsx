@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  ArrowLeft,
   BookOpen,
   Flame,
   LayoutDashboard,
   LogOut,
   RotateCcw,
+  Sparkles,
   Trophy,
 } from 'lucide-react'
 import { fetchMe, solveQuestion } from './api'
@@ -12,12 +14,20 @@ import { AdminDashboard } from './components/AdminDashboard'
 import { PinLogin } from './components/PinLogin'
 import { PracticeLoop } from './components/PracticeLoop'
 import { QuestionInput } from './components/QuestionInput'
+import { RoomMenu } from './components/RoomMenu'
 import { TutorCard } from './components/TutorCard'
+import { CoachDock, RoomHub } from './scene/Scene3D'
+import type { Mood } from './scene/mood'
+import type { BoardId } from './scene/types'
+import { useFx } from './scene/useFx'
 import type { SolveResponse, UserProfile } from './types'
 
 const STORAGE_KEY = 'study_coach_pin'
 
+type View = 'room' | 'ask' | 'lesson'
+
 export default function App() {
+  const fx = useFx()
   const [pin, setPin] = useState<string | null>(() =>
     sessionStorage.getItem(STORAGE_KEY)
   )
@@ -31,6 +41,22 @@ export default function App() {
   const [session, setSession] = useState<SolveResponse | null>(null)
   const [solving, setSolving] = useState(false)
   const [solveError, setSolveError] = useState<string | null>(null)
+
+  // Navigation: the room is home; boards lead to the ask and lesson views
+  const [view, setView] = useState<View>('room')
+  const [roomFrom, setRoomFrom] = useState<BoardId | 'entry' | null>(null)
+  const [focus, setFocus] = useState<BoardId | null>(null)
+
+  // Coach mood: set it, optionally auto-return to idle after resetMs
+  const [mood, setMoodState] = useState<Mood>('idle')
+  const moodTimer = useRef<number | undefined>(undefined)
+  const setMood = useCallback((next: Mood, resetMs?: number) => {
+    window.clearTimeout(moodTimer.current)
+    setMoodState(next)
+    if (resetMs) {
+      moodTimer.current = window.setTimeout(() => setMoodState('idle'), resetMs)
+    }
+  }, [])
 
   useEffect(() => {
     if (!pin) {
@@ -52,11 +78,17 @@ export default function App() {
       .finally(() => setBooting(false))
   }, [pin])
 
-  async function handleLogin(enteredPin: string) {
+  async function handleLogin(enteredPin: string, onVerified?: () => void) {
     const me = await fetchMe(enteredPin)
+    // Let the door-opening animation play before swapping screens
+    onVerified?.()
+    if (fx.enabled) await new Promise((r) => setTimeout(r, 1300))
     sessionStorage.setItem(STORAGE_KEY, enteredPin)
     setPin(enteredPin)
     setProfile(me)
+    setView('room')
+    setFocus(null)
+    setRoomFrom(fx.enabled ? 'entry' : null)
     if (me.role === 'admin') {
       setAdminView('dashboard')
       window.history.replaceState({}, '', '/dashboard')
@@ -71,6 +103,10 @@ export default function App() {
     setProfile(null)
     setSession(null)
     setSolveError(null)
+    setView('room')
+    setFocus(null)
+    setRoomFrom(null)
+    setMood('idle')
     window.history.replaceState({}, '', '/')
   }
 
@@ -78,6 +114,23 @@ export default function App() {
     const next = adminView === 'dashboard' ? 'study' : 'dashboard'
     setAdminView(next)
     window.history.replaceState({}, '', next === 'dashboard' ? '/dashboard' : '/')
+  }
+
+  /** Tapping a wall board: fly the camera into it, then swap to that view. */
+  function handleBoard(id: BoardId) {
+    if (focus || id === 'progress') return
+    if (id === 'lesson' && !session) return
+    setFocus(id)
+    window.setTimeout(() => {
+      setRoomFrom(id)
+      setFocus(null)
+      setView(id)
+    }, 650)
+  }
+
+  function goRoom() {
+    setRoomFrom(view === 'lesson' ? 'lesson' : 'ask')
+    setView('room')
   }
 
   async function handleSolve(payload: {
@@ -92,15 +145,19 @@ export default function App() {
     setSolving(true)
     setSolveError(null)
     setActiveSubject(payload.subject)
+    setMood('thinking')
     try {
       const res = await solveQuestion(pin, payload)
       setSession(res)
+      setView('lesson')
+      setMood('happy', 2200)
     } catch (err) {
       setSolveError(
         err instanceof Error
           ? err.message
           : 'Something went wrong while solving. Please try again.'
       )
+      setMood('oops', 3000)
     } finally {
       setSolving(false)
     }
@@ -116,36 +173,98 @@ export default function App() {
 
   if (booting) {
     return (
-      <div className="min-h-screen flex items-center justify-center text-slate-500 text-sm">
+      <div className="room min-h-dvh flex items-center justify-center text-white/70 text-sm">
         Loading your study space...
       </div>
     )
   }
 
   if (!pin || !profile) {
-    return <PinLogin onLogin={handleLogin} />
+    return (
+      <PinLogin
+        enabled3d={fx.enabled}
+        canToggle3d={fx.supported}
+        onToggle3d={fx.toggle}
+        onLogin={handleLogin}
+      />
+    )
   }
 
   const isDashboardMode = profile.role === 'admin' && adminView === 'dashboard'
+  const dark = !isDashboardMode // admin dashboard keeps the plain light theme
+  const firstName = profile.display_name.split(' ')[0]
+  const streak = profile.current_streak ?? 0
+  const xp = profile.total_xp ?? 0
+  const topic = session?.topic ?? null
+  const hub3d = dark && fx.enabled && view === 'room'
+  const showDock = dark && fx.enabled && view !== 'room'
+
+  const backBar = (
+    <div className="flex items-center justify-between">
+      <button
+        type="button"
+        onClick={goRoom}
+        className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-300 hover:text-amber-200 cursor-pointer"
+      >
+        <ArrowLeft className="w-3.5 h-3.5" />
+        Back to the room
+      </button>
+      {view === 'lesson' && (
+        <button
+          type="button"
+          onClick={() => {
+            setSession(null)
+            setView('ask')
+          }}
+          className="inline-flex items-center gap-1 text-xs font-medium text-amber-300 hover:text-amber-200 cursor-pointer"
+        >
+          <RotateCcw className="w-3.5 h-3.5" />
+          Ask a new question
+        </button>
+      )}
+    </div>
+  )
 
   return (
-    <div className="min-h-screen bg-slate-50 pb-12">
+    <div
+      className={`min-h-dvh ${
+        dark ? 'room' : 'bg-slate-50'
+      } ${hub3d ? 'flex flex-col' : dark ? 'pb-28' : 'pb-12'}`}
+    >
       {/* Top bar */}
-      <header className="sticky top-0 z-10 bg-white/90 backdrop-blur border-b border-slate-200">
+      <header
+        className={`sticky top-0 z-10 backdrop-blur border-b ${
+          dark
+            ? 'bg-[#0a1b22]/80 border-white/10'
+            : 'bg-white/90 border-slate-200'
+        }`}
+      >
         <div
           className={`${
             isDashboardMode ? 'max-w-4xl' : 'max-w-2xl'
           } mx-auto px-4 py-3 flex items-center justify-between gap-3`}
         >
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0">
+            <div
+              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                dark ? 'bg-amber-400 text-slate-900' : 'bg-indigo-600 text-white'
+              }`}
+            >
               <BookOpen className="w-4 h-4" />
             </div>
             <div className="min-w-0">
-              <p className="font-bold text-slate-900 text-sm truncate">
+              <p
+                className={`font-bold text-sm truncate ${
+                  dark ? 'text-white' : 'text-slate-900'
+                }`}
+              >
                 {profile.display_name}
               </p>
-              <p className="text-xs text-slate-500 truncate">
+              <p
+                className={`text-xs truncate ${
+                  dark ? 'text-white/60' : 'text-slate-500'
+                }`}
+              >
                 {profile.role === 'admin'
                   ? isDashboardMode
                     ? 'Monitor Dashboard'
@@ -169,20 +288,40 @@ export default function App() {
               <>
                 <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
                   <Flame className="w-3.5 h-3.5 text-amber-500" />
-                  {profile.current_streak ?? 0}d
+                  {streak}d
                 </span>
                 <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-800 text-xs font-semibold">
                   <Trophy className="w-3.5 h-3.5 text-indigo-600" />
-                  {profile.total_xp ?? 0} XP
+                  {xp} XP
                 </span>
               </>
+            )}
+
+            {dark && fx.supported && (
+              <button
+                type="button"
+                onClick={fx.toggle}
+                title={fx.pref ? 'Turn 3D off' : 'Turn 3D on'}
+                aria-pressed={fx.pref}
+                className={`p-2 rounded-lg transition cursor-pointer ${
+                  fx.pref
+                    ? 'text-amber-300 hover:bg-white/10'
+                    : 'text-white/40 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                <Sparkles className="w-4 h-4" />
+              </button>
             )}
 
             <button
               type="button"
               onClick={handleLogout}
               title="Switch user"
-              className="p-2 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition cursor-pointer"
+              className={`p-2 rounded-lg transition cursor-pointer ${
+                dark
+                  ? 'text-white/60 hover:text-white hover:bg-white/10'
+                  : 'text-slate-500 hover:text-slate-900 hover:bg-slate-100'
+              }`}
             >
               <LogOut className="w-4 h-4" />
             </button>
@@ -190,60 +329,95 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main workspace */}
-      <main
-        className={`${
-          isDashboardMode ? 'max-w-4xl' : 'max-w-2xl'
-        } mx-auto px-4 pt-5 space-y-5`}
-      >
-        {isDashboardMode ? (
-          <AdminDashboard pin={pin} />
-        ) : (
-          <>
-            {solveError && (
-              <div className="rounded-xl bg-rose-50 border border-rose-200 p-3.5 text-sm text-rose-700">
-                {solveError}
-              </div>
-            )}
+      {hub3d ? (
+        /* The room: boards on the wall are the menu */
+        <div className="relative flex-1 min-h-0">
+          <RoomHub
+            mood={mood}
+            streak={streak}
+            xp={xp}
+            topic={topic}
+            from={roomFrom}
+            focus={focus}
+            onBoard={handleBoard}
+          />
 
-            {!session ? (
-              <QuestionInput
-                pin={pin}
-                solving={solving}
-                onSolve={handleSolve}
-              />
-            ) : (
-              <>
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                    Active Lesson
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setSession(null)}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-800 cursor-pointer"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    Ask a new question
-                  </button>
+          {/* same options for keyboard and screen-reader users */}
+          <div className="sr-only">
+            <button type="button" onClick={() => handleBoard('ask')}>
+              Ask a question
+            </button>
+            {topic && (
+              <button type="button" onClick={() => handleBoard('lesson')}>
+                Continue lesson: {topic}
+              </button>
+            )}
+          </div>
+
+          {roomFrom === 'entry' && (
+            <div className="light-fade pointer-events-none absolute inset-0 z-20 bg-amber-100" />
+          )}
+        </div>
+      ) : (
+        <main
+          className={`${
+            isDashboardMode ? 'max-w-4xl' : 'max-w-2xl'
+          } w-full mx-auto px-4 pt-5 space-y-5`}
+        >
+          {isDashboardMode ? (
+            <AdminDashboard pin={pin} />
+          ) : (
+            <>
+              {solveError && (
+                <div className="rounded-xl bg-rose-50 border border-rose-200 p-3.5 text-sm text-rose-700">
+                  {solveError}
                 </div>
+              )}
 
-                <TutorCard subject={activeSubject} session={session} />
-
-                <PracticeLoop
-                  key={session.session_id}
-                  pin={pin}
-                  sessionId={session.session_id}
-                  subject={activeSubject}
-                  questions={session.practice_questions}
-                  onStatsUpdate={handleStatsUpdate}
-                  onFinishSession={() => setSession(null)}
+              {view === 'room' && (
+                <RoomMenu
+                  name={firstName}
+                  streak={streak}
+                  xp={xp}
+                  topic={topic}
+                  onAsk={() => setView('ask')}
+                  onLesson={() => setView('lesson')}
                 />
-              </>
-            )}
-          </>
-        )}
-      </main>
+              )}
+
+              {view === 'ask' && (
+                <>
+                  {backBar}
+                  <QuestionInput pin={pin} solving={solving} onSolve={handleSolve} />
+                </>
+              )}
+
+              {view === 'lesson' && session && (
+                <>
+                  {backBar}
+                  <TutorCard subject={activeSubject} session={session} />
+                  <PracticeLoop
+                    key={session.session_id}
+                    pin={pin}
+                    sessionId={session.session_id}
+                    subject={activeSubject}
+                    questions={session.practice_questions}
+                    onStatsUpdate={handleStatsUpdate}
+                    onFinishSession={() => {
+                      setSession(null)
+                      setRoomFrom('lesson')
+                      setView('room')
+                    }}
+                    onMood={setMood}
+                  />
+                </>
+              )}
+            </>
+          )}
+        </main>
+      )}
+
+      {showDock && <CoachDock mood={mood} />}
     </div>
   )
 }
