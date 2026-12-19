@@ -1,0 +1,13 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+
+body {
+  @apply bg-slate-50 text-slate-900 antialiased;
+}
+
+/* Keep wide display equations scrollable on small phone screens */
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25rem 0;
+}
